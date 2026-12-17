@@ -4,6 +4,7 @@ import { Dimensions, PanResponder, Pressable, StyleSheet, Text, View } from 'rea
 import Svg, { Circle, G, Line, Rect } from 'react-native-svg';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { StatusBar } from 'expo-status-bar';
+import { LangToggle, useDocTitle, useLang } from './lang';
 
 const KEY = 'curling:v1';
 const CW = 36; // シートの幅（単位）
@@ -121,24 +122,73 @@ function cpuPlan(stones) {
 // 各投：p 強さ、aim 狙う秒数、curl 曲げた向き、sweep スイープ秒数、hit 他のストーンに当てた、house ハウスに残った、out 奥か横へ出た、short ホッグライン手前
 const TYPES = [
   { name: '熱血スイーパー', emoji: '🧹', test: (m) => m.sweep >= 1.5,
-    text: 'すべっている間、全力でこすり続けました。最後まであきらめずに力を出し切る努力家です。' },
+    text: 'すべっている間、全力でこすり続けました。最後まであきらめずに力を出し切る努力家です。',
+    en: ['Passionate Sweeper', 'You swept with everything you had. A hard worker who never gives up until the very end.'] },
   { name: '攻めのショットメーカー', emoji: '💥', test: (m) => m.hit >= 0.5,
-    text: '相手のストーンにどんどん当てにいきました。待つより自分から動いて流れを変える、積極的な人です。' },
+    text: '相手のストーンにどんどん当てにいきました。待つより自分から動いて流れを変える、積極的な人です。',
+    en: ['Aggressive Shot-Maker', "You kept going after the other stones. You don't wait around — you make your own momentum."] },
   { name: '正確な職人', emoji: '🎯', test: (m) => m.house >= 0.75,
-    text: '投げたストーンがしっかりハウスに残りました。狙ったところへきちんと届ける、仕事がていねいな人です。' },
+    text: '投げたストーンがしっかりハウスに残りました。狙ったところへきちんと届ける、仕事がていねいな人です。',
+    en: ['Precision Craftsperson', 'Your stones stayed in the house. You deliver exactly where you aim, with careful work.'] },
   { name: '突き抜ける情熱家', emoji: '🚀', test: (m) => m.out >= 0.5 || m.p >= P_TEE + 0.12,
-    text: '勢いあまって奥まで行きがちでした。気持ちが前に出る、エネルギーにあふれた人です。' },
+    text: '勢いあまって奥まで行きがちでした。気持ちが前に出る、エネルギーにあふれた人です。',
+    en: ['Unstoppable Enthusiast', 'Your stones tended to fly past the house. Your energy and drive always push forward.'] },
   { name: '石橋をたたく慎重派', emoji: '🪨', test: (m) => m.short >= 0.5 || m.p <= P_TEE - 0.1,
-    text: '控えめな強さで投げていました。やりすぎるより足りないほうを選ぶ、手堅い人です。' },
+    text: '控えめな強さで投げていました。やりすぎるより足りないほうを選ぶ、手堅い人です。',
+    en: ['Cautious and Steady', 'You threw on the gentle side. You would rather come up short than overdo it.'] },
   { name: '気分で変える自由人', emoji: '🔄', test: (m) => m.n >= 3 && m.switches >= (m.n - 1) / 2,
-    text: '曲げる向きをよく切り替えました。決まったやり方にしばられず、その場で工夫できる人です。' },
+    text: '曲げる向きをよく切り替えました。決まったやり方にしばられず、その場で工夫できる人です。',
+    en: ['Free-Spirited Improviser', "You kept switching the curl. You aren't tied to one way and adapt on the spot."] },
   { name: 'じっくり作戦家', emoji: '🧠', test: (m) => m.aim > 3,
-    text: '一投ごとに時間をかけて狙いました。全体を見わたして、先の展開まで考える人です。' },
+    text: '一投ごとに時間をかけて狙いました。全体を見わたして、先の展開まで考える人です。',
+    en: ['Patient Tactician', 'You took your time on every throw. You see the whole picture and plan ahead.'] },
   { name: '即断即決タイプ', emoji: '⚡', test: (m) => m.aim < 1,
-    text: '迷わずすぐに投げていました。決断が早く、テンポよく物事を進める人です。' },
+    text: '迷わずすぐに投げていました。決断が早く、テンポよく物事を進める人です。',
+    en: ['Quick Decision-Maker', 'You threw without hesitation. You decide fast and keep things moving.'] },
   { name: 'チームの調整役', emoji: '🤝', test: () => true,
-    text: '強さも狙いもちょうどよく、かたよりがありません。まわりに合わせて全体をまとめられる人です。' },
+    text: '強さも狙いもちょうどよく、かたよりがありません。まわりに合わせて全体をまとめられる人です。',
+    en: ['Team Coordinator', 'Balanced power and aim with no extremes. You fit in and bring everyone together.'] },
 ];
+
+// 画面の言葉
+const T = {
+  ja: {
+    docTitle: 'カーリング｜CPUと3エンド勝負',
+    you: 'あなた', end: (i, n) => `第 ${i} エンド / ${n}`, endOver: (i) => `第 ${i} エンド終了`,
+    endPts: (team, pts) => (team === 'me' ? `あなたに ${pts} 点` : team === 'cpu' ? `CPU に ${pts} 点` : '0 点（ブランクエンド）'),
+    totalLine: (a, b) => `合計　あなた ${a} - ${b} CPU`,
+    endHead: 'このエンドの投げ方でわかる あなたの性格', gameHead: '1 試合全体の投げ方でわかる あなたの性格',
+    nextEnd: '次のエンドへ', seeResult: '試合結果を見る',
+    win: '🏆 あなたの勝ち！', lose: 'CPU の勝ち', draw: '引き分け', sum: '計',
+    record: (r) => `通算　${r.win} 勝 ${r.lose} 敗 ${r.draw} 分`, again: 'もう一試合',
+    left: '↺ 左へ曲げる', right: '↻ 右へ曲げる',
+    hintAim: '引っぱって離すと投げる（引く長さ＝強さ）。曲がる分だけ反対側をねらおう',
+    hintSweeping: '🧹 ゴシゴシ！ よくすべって、曲がりにくくなる',
+    hintSweep: '画面をこするとスイープ（遠くまで、まっすぐに）', hintCpu: 'CPU の番です',
+    power: (p) => `強さ ${p}%（縦の線がティーまで届く目安）`,
+    basis: (m) => `強さ ${Math.round(m.p * 100)}%・狙う時間 ${m.aim.toFixed(1)} 秒・スイープ ${m.sweep.toFixed(1)} 秒・当てた ${Math.round(m.hit * 100)}%・ハウスに残った ${Math.round(m.house * 100)}%（${m.n} 投）`,
+    top: (n, t, k) => `これまで ${n} 試合でいちばん多いのは「${t}」（${k} 回）`,
+  },
+  en: {
+    docTitle: 'Curling | 3 ends vs. the CPU',
+    you: 'You', end: (i, n) => `End ${i} / ${n}`, endOver: (i) => `End ${i} complete`,
+    endPts: (team, pts) => (team === 'me' ? `You score ${pts}` : team === 'cpu' ? `CPU scores ${pts}` : '0 points (blank end)'),
+    totalLine: (a, b) => `Total　You ${a} - ${b} CPU`,
+    endHead: 'What this end says about you', gameHead: 'What your whole game says about you',
+    nextEnd: 'Next end', seeResult: 'See results',
+    win: '🏆 You win!', lose: 'CPU wins', draw: 'Draw', sum: 'Total',
+    record: (r) => `Record　${r.win} W  ${r.lose} L  ${r.draw} D`, again: 'Play again',
+    left: '↺ Curl left', right: '↻ Curl right',
+    hintAim: 'Drag back and release to throw (longer drag = more power). Aim to the opposite side of the curl.',
+    hintSweeping: '🧹 Sweep! It slides farther and curls less',
+    hintSweep: 'Rub the screen to sweep (farther and straighter)', hintCpu: "CPU's turn",
+    power: (p) => `Power ${p}% (the red line reaches the tee)`,
+    basis: (m) => `Power ${Math.round(m.p * 100)}% · Aim ${m.aim.toFixed(1)}s · Sweep ${m.sweep.toFixed(1)}s · Hits ${Math.round(m.hit * 100)}% · In house ${Math.round(m.house * 100)}% (${m.n} throws)`,
+    top: (n, t, k) => `Most common in your ${n} games: "${t}" (${k} times)`,
+  },
+};
+const typeName = (t, lang) => (lang === 'en' ? t.en[0] : t.name);
+const typeText = (t, lang) => (lang === 'en' ? t.en[1] : t.text);
 
 function diagnose(throws) {
   const n = throws.length;
@@ -152,20 +202,19 @@ function diagnose(throws) {
     hit: avg((t) => (t.hit ? 1 : 0)), house: avg((t) => (t.house ? 1 : 0)),
     out: avg((t) => (t.out ? 1 : 0)), short: avg((t) => (t.short ? 1 : 0)),
   };
-  const t = TYPES.find((x) => x.test(m));
-  const basis = `強さ ${Math.round(m.p * 100)}%・狙う時間 ${m.aim.toFixed(1)} 秒・スイープ ${m.sweep.toFixed(1)} 秒・当てた ${Math.round(m.hit * 100)}%・ハウスに残った ${Math.round(m.house * 100)}%（${n} 投）`;
-  return { name: t.name, emoji: t.emoji, text: t.text, basis };
+  // 言葉は表示のときに選ぶので、ここでは当てはまったタイプと材料だけ返す
+  return { t: TYPES.find((x) => x.test(m)), m };
 }
 
-function Diag({ d, head, top, rounds }) {
+function Diag({ d, head, lang, L, top, rounds }) {
   if (!d) return null;
   return (
     <View style={st.diag}>
       <Text style={st.diagHead}>{head}</Text>
-      <Text style={st.diagName}>{d.emoji} {d.name}</Text>
-      <Text style={st.diagText}>{d.text}</Text>
-      <Text style={st.diagBasis}>{d.basis}</Text>
-      {top && <Text style={st.diagTop}>これまで {rounds} 試合でいちばん多いのは「{top.emoji} {top.name}」（{top.n} 回）</Text>}
+      <Text style={st.diagName}>{d.t.emoji} {typeName(d.t, lang)}</Text>
+      <Text style={st.diagText}>{typeText(d.t, lang)}</Text>
+      <Text style={st.diagBasis}>{L.basis(d.m)}</Text>
+      {top && <Text style={st.diagTop}>{L.top(rounds, `${top.t.emoji} ${typeName(top.t, lang)}`, top.n)}</Text>}
     </View>
   );
 }
@@ -185,6 +234,9 @@ function Stone({ s, mark }) {
 }
 
 export default function App() {
+  const [lang, setLang] = useLang();
+  const L = T[lang];
+  useDocTitle(L.docTitle);
   const stones = useRef([]);
   const [endIdx, setEndIdx] = useState(0);
   const [first, setFirst] = useState('me'); // このエンドで先に投げるチーム
@@ -311,10 +363,9 @@ export default function App() {
       const gd = diagnose(myThrows.current);
       const types = { ...(record.types || {}) };
       if (gd) {
-        types[gd.name] = (types[gd.name] || 0) + 1;
+        types[gd.t.name] = (types[gd.t.name] || 0) + 1;
         const top = Object.entries(types).sort((a, b) => b[1] - a[1])[0];
-        const tt = TYPES.find((x) => x.name === top[0]);
-        gd.top = top[1] >= 2 ? { name: tt.name, emoji: tt.emoji, n: top[1] } : null;
+        gd.top = top[1] >= 2 ? { t: TYPES.find((x) => x.name === top[0]), n: top[1] } : null;
       }
       setGameDiag(gd);
       const nr = { ...record, [res]: record[res] + 1, types };
@@ -370,21 +421,22 @@ export default function App() {
   }
 
   let hint = '';
-  if (phase === 'aim') hint = '引っぱって離すと投げる（引く長さ＝強さ）。曲がる分だけ反対側をねらおう';
-  else if (phase === 'moving' && thrower === 'me') hint = sweeping ? '🧹 ゴシゴシ！ よくすべって、曲がりにくくなる' : '画面をこするとスイープ（遠くまで、まっすぐに）';
-  else if (phase === 'cpuWait' || phase === 'moving') hint = 'CPU の番です';
+  if (phase === 'aim') hint = L.hintAim;
+  else if (phase === 'moving' && thrower === 'me') hint = sweeping ? L.hintSweeping : L.hintSweep;
+  else if (phase === 'cpuWait' || phase === 'moving') hint = L.hintCpu;
 
   return (
     <View style={st.root}>
       <StatusBar style="dark" />
+      <LangToggle lang={lang} setLang={setLang} />
       <View style={st.head}>
         <Text style={st.headBig}>
-          <Text style={{ color: '#D63031' }}>あなた {totals.me}</Text>
+          <Text style={{ color: '#D63031' }}>{L.you} {totals.me}</Text>
           <Text style={{ color: '#555' }}> - </Text>
           <Text style={{ color: '#B98900' }}>{totals.cpu} CPU</Text>
         </Text>
         <Text style={st.headSmall}>
-          第 {endIdx + 1} エンド / {ENDS}　 <Text style={{ color: '#D63031' }}>{dots(left.me)}</Text>　<Text style={{ color: '#B98900' }}>{dots(left.cpu)}</Text>
+          {L.end(endIdx + 1, ENDS)}　 <Text style={{ color: '#D63031' }}>{dots(left.me)}</Text>　<Text style={{ color: '#B98900' }}>{dots(left.cpu)}</Text>
         </Text>
       </View>
 
@@ -420,14 +472,14 @@ export default function App() {
         {phase === 'endResult' && lastEnd && (
           <View style={[st.overlay, st.overlayLow]}>
             <View style={st.card}>
-              <Text style={st.cardHead}>第 {endIdx + 1} エンド終了</Text>
+              <Text style={st.cardHead}>{L.endOver(endIdx + 1)}</Text>
               <Text style={[st.cardBig, { color: lastEnd.team === 'me' ? '#D63031' : lastEnd.team === 'cpu' ? '#B98900' : '#333' }]}>
-                {lastEnd.team === 'me' ? `あなたに ${lastEnd.pts} 点` : lastEnd.team === 'cpu' ? `CPU に ${lastEnd.pts} 点` : '0 点（ブランクエンド）'}
+                {L.endPts(lastEnd.team, lastEnd.pts)}
               </Text>
-              <Text style={st.cardMid}>合計　あなた {totals.me} - {totals.cpu} CPU</Text>
-              <Diag d={lastEnd.diag} head="このエンドの投げ方でわかる あなたの性格" />
+              <Text style={st.cardMid}>{L.totalLine(totals.me, totals.cpu)}</Text>
+              <Diag d={lastEnd.diag} head={L.endHead} lang={lang} L={L} />
               <Pressable style={st.btn} onPress={nextEnd}>
-                <Text style={st.btnText}>{endIdx + 1 < ENDS ? '次のエンドへ' : '試合結果を見る'}</Text>
+                <Text style={st.btnText}>{endIdx + 1 < ENDS ? L.nextEnd : L.seeResult}</Text>
               </Pressable>
             </View>
           </View>
@@ -437,18 +489,18 @@ export default function App() {
           <View style={st.overlay}>
             <View style={st.card}>
               <Text style={[st.cardBig, { color: totals.me > totals.cpu ? '#D63031' : '#333' }]}>
-                {totals.me > totals.cpu ? '🏆 あなたの勝ち！' : totals.me < totals.cpu ? 'CPU の勝ち' : '引き分け'}
+                {totals.me > totals.cpu ? L.win : totals.me < totals.cpu ? L.lose : L.draw}
               </Text>
               <View style={st.table}>
-                <View style={st.col}><Text style={st.th}> </Text><Text style={[st.td, { color: '#D63031' }]}>あなた</Text><Text style={[st.td, { color: '#B98900' }]}>CPU</Text></View>
+                <View style={st.col}><Text style={st.th}> </Text><Text style={[st.td, { color: '#D63031' }]}>{L.you}</Text><Text style={[st.td, { color: '#B98900' }]}>CPU</Text></View>
                 {endScores.map((r, i) => (
                   <View key={i} style={st.col}><Text style={st.th}>{i + 1}</Text><Text style={st.td}>{r.me}</Text><Text style={st.td}>{r.cpu}</Text></View>
                 ))}
-                <View style={st.col}><Text style={st.th}>計</Text><Text style={[st.td, st.bold]}>{totals.me}</Text><Text style={[st.td, st.bold]}>{totals.cpu}</Text></View>
+                <View style={st.col}><Text style={st.th}>{L.sum}</Text><Text style={[st.td, st.bold]}>{totals.me}</Text><Text style={[st.td, st.bold]}>{totals.cpu}</Text></View>
               </View>
-              <Diag d={gameDiag} head="1 試合全体の投げ方でわかる あなたの性格" top={gameDiag && gameDiag.top} rounds={record.win + record.lose + record.draw} />
-              <Text style={st.cardSmall}>通算　{record.win} 勝 {record.lose} 敗 {record.draw} 分</Text>
-              <Pressable style={st.btn} onPress={restart}><Text style={st.btnText}>もう一試合</Text></Pressable>
+              <Diag d={gameDiag} head={L.gameHead} lang={lang} L={L} top={gameDiag && gameDiag.top} rounds={record.win + record.lose + record.draw} />
+              <Text style={st.cardSmall}>{L.record(record)}</Text>
+              <Pressable style={st.btn} onPress={restart}><Text style={st.btnText}>{L.again}</Text></Pressable>
             </View>
           </View>
         )}
@@ -457,10 +509,10 @@ export default function App() {
       {phase === 'aim' && (
         <View style={st.curlRow}>
           <Pressable style={[st.curlBtn, curl === -1 && st.curlOn]} onPress={() => setCurl(-1)}>
-            <Text style={[st.curlText, curl === -1 && st.curlTextOn]}>↺ 左へ曲げる</Text>
+            <Text style={[st.curlText, curl === -1 && st.curlTextOn]}>{L.left}</Text>
           </Pressable>
           <Pressable style={[st.curlBtn, curl === 1 && st.curlOn]} onPress={() => setCurl(1)}>
-            <Text style={[st.curlText, curl === 1 && st.curlTextOn]}>↻ 右へ曲げる</Text>
+            <Text style={[st.curlText, curl === 1 && st.curlTextOn]}>{L.right}</Text>
           </Pressable>
         </View>
       )}
@@ -470,7 +522,7 @@ export default function App() {
           <View style={[st.meterTick, { left: `${P_TEE * 100}%` }]} />
         </View>
       )}
-      <Text style={st.hint}>{aimInfo ? `強さ ${Math.round(aimInfo.p * 100)}%（縦の線がティーまで届く目安）` : hint}</Text>
+      <Text style={st.hint}>{aimInfo ? L.power(Math.round(aimInfo.p * 100)) : hint}</Text>
     </View>
   );
 }
