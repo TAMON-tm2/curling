@@ -1,0 +1,18 @@
+{
+  "expo": {
+    "name": "カーリング",
+    "slug": "curling",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "light",
+    "web": {
+      "favicon": "./assets/favicon.png"
+    },
+    "owner": "tamonitlab",
+    "extra": {
+      "eas": {
+        "projectId": "2e66dc84-b8a6-43de-9766-c220824dc1d5"
+      }
+    }
+  }
+}
