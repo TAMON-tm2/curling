@@ -32,6 +32,8 @@ const CPU_SPEED_SPREAD = 0.16; // 投げる速さのばらつき（割合。±�
 const CPU_TARGET_SPREAD = 6; // 中心をねらうときの、ねらう点のばらつき（±この半分）
 const CPU_TAKEOUT_SPEED = 34; // 相手のストーンをはじき出すときの速さ
 const CPU_GUARD_RATE = 0.4; // 自分が一番のときにガードを置く割合
+// 自分が投げた番の石の動きの速さ（CPU の番はいつも 1。1 = もとの速さ。小さいほどゆっくり滑り、投げた後に操作できる時間が長くなる。届く距離・曲がる幅は変わらない）
+const SIM_SPEED = 0.6;
 // 演出
 const HITSTOP_MS = 60; // ぶつかった瞬間に止める時間
 const CM_PER_UNIT = 10; // 1 単位 = 10cm（ストーンの半径 1.45 ≒ 実物の 14.5cm）
@@ -153,7 +155,7 @@ function cpuPlan(stones) {
 // 投げ方で性格診断（上から順に当てはまったものになる）
 // 各投：p 強さ、aim 狙う秒数、curl 主に押した側（-1 左 / 0 / 1 右）、press 押して操った秒数、hit 他のストーンに当てた、house ハウスに残った、out 奥か横へ出た、short ホッグライン手前
 const TYPES = [
-  { name: '粘りの操縦士', emoji: '🕹️', test: (m) => m.press >= 3,
+  { name: '粘りの操縦士', emoji: '🕹️', test: (m) => m.press >= 3 / SIM_SPEED,
     text: 'すべっている間、ずっと押して石を操り続けました。最後まであきらめずに力を出し切る努力家です。',
     en: ['Never-Give-Up Pilot', 'You kept pressing and steering the whole way. A hard worker who never gives up until the very end.'] },
   { name: '攻めのショットメーカー', emoji: '💥', test: (m) => m.hit >= 0.5,
@@ -389,14 +391,14 @@ export default function App() {
     let raf;
     let last = null;
     const f = (t) => {
-      const dt = last == null ? 1 / 60 : Math.min(0.033, (t - last) / 1000);
+      const dt = (last == null ? 1 / 60 : Math.min(0.033, (t - last) / 1000)) * (thrower === 'me' ? SIM_SPEED : 1);   // 自分の番だけゆっくり滑らせる（CPU の番はもとの速さ）
       last = t;
       const now = performance.now();
       const F = fx.current;
       if (now < F.stopUntil) { setTick((x) => x + 1); raf = requestAnimationFrame(f); return; } // ヒットストップ
       const eff = thrower === 'me' ? pressEffect(press.current) : null;
       const rec = curRec.current;
-      if (eff && rec) { rec.press += dt; rec.side += eff.curl * dt; }
+      if (eff && rec) { rec.press += dt / SIM_SPEED; rec.side += eff.curl * dt; }   // 押した時間は実際の秒数で記録
       HITS.length = 0;
       const moving = step(stones.current, dt, eff);
       // 押している間は、投げたストーンのうしろに氷の粒が舞う
