@@ -1,6 +1,6 @@
-// カーリング：CPU と 3 エンド対戦。引っぱって投げ、すべっている間は画面をこすってスイープする
+// カーリング：CPU と 3 エンド対戦。引っぱってまっすぐ投げ、すべっている間は押す位置で曲げる・伸ばす・止める
 import React, { useEffect, useRef, useState } from 'react';
-import { Dimensions, PanResponder, Pressable, StyleSheet, Text, View } from 'react-native';
+import { Animated, Dimensions, Linking, PanResponder, Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import Svg, { Circle, G, Line, Rect } from 'react-native-svg';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { StatusBar } from 'expo-status-bar';
@@ -17,10 +17,25 @@ const BACK = 12; // バックライン（これを完全に越えたら除外）
 const HOG = 46; // ホッグライン（越えなかったら除外）
 const RX = 18; // 投げる位置
 const RY = 80;
-const DEC = 8; // ふつうの減速
-const DEC_SWEEP = 5; // スイープ中の減速
-const CURL_K = 1.3; // 曲がりの強さ
+const DEC = 8; // ふつうの減速（押していないとき）
 const E = 0.9; // ストーン同士の反発
+// 投げた後、画面を押している間だけ効く操作。押す位置がハウスの中心から離れるほど強く効く
+const PRESS_X_FULL = 12; // 中心から左右にこれだけ離れた所を押すと、曲がりが最大
+const PRESS_FAR_FULL = 16; // 中心より先（奥）にこれだけ離れた所を押すと、伸びが最大
+const PRESS_NEAR_FULL = 30; // 中心より手前にこれだけ離れた所を押すと、ブレーキが最大
+const PRESS_CURL = 3.2; // 曲がりの強さ（最大のときの横向きの加速度。遅いほど曲がりやすい）
+const PRESS_GLIDE = 0.45; // 先を押したときに減らす摩擦の割合（最大で 8 → 4.4）
+const PRESS_BRAKE = 1.5; // 手前を押したときに増やす摩擦の割合（最大で 8 → 20）
+// CPU の強さ（ばらつきを大きくするほど弱くなる）
+const CPU_AIM_SPREAD = 0.12; // 投げる向きのばらつき（ラジアン。±この半分）
+const CPU_SPEED_SPREAD = 0.16; // 投げる速さのばらつき（割合。±この半分）
+const CPU_TARGET_SPREAD = 6; // 中心をねらうときの、ねらう点のばらつき（±この半分）
+const CPU_TAKEOUT_SPEED = 34; // 相手のストーンをはじき出すときの速さ
+const CPU_GUARD_RATE = 0.4; // 自分が一番のときにガードを置く割合
+// 演出
+const HITSTOP_MS = 60; // ぶつかった瞬間に止める時間
+const CM_PER_UNIT = 10; // 1 単位 = 10cm（ストーンの半径 1.45 ≒ 実物の 14.5cm）
+const SHARE_URL = 'https://tamon-tm2.github.io/curling/';
 const VMIN = 14;
 const VMAX = 38;
 const MAXDRAG = 150; // いちばん強く投げるのに引っぱる長さ（画面の点）
@@ -49,24 +64,40 @@ function scoreEnd(stones) {
   return { team: h[0].team, pts };
 }
 
-// 1 コマ進める。返り値：まだ動いているか
-function step(stones, dt, sweeping) {
+// 押している位置 → 効き方（curl：-1 左〜+1 右、glide：0〜1 伸びる、brake：0〜1 止まる）
+function pressEffect(p) {
+  if (!p) return null;
+  const dx = p.x - HX, dy = p.y - HY; // dy が - なら中心より先（奥）、+ なら手前
+  return {
+    curl: Math.max(-1, Math.min(1, dx / PRESS_X_FULL)),
+    glide: dy < 0 ? Math.min(1, -dy / PRESS_FAR_FULL) : 0,
+    brake: dy > 0 ? Math.min(1, dy / PRESS_NEAR_FULL) : 0,
+  };
+}
+// 押している間の摩擦（減速）。離しているときは DEC のまま
+const decOf = (eff) => (eff ? DEC * (1 - PRESS_GLIDE * eff.glide + PRESS_BRAKE * eff.brake) : DEC);
+
+const HITS = []; // ぶつかった場所と強さ（演出用。物理には使わない）
+
+// 1 コマ進める。eff：押している効き方（投げたばかりのストーンにだけ効く）。返り値：まだ動いているか
+function step(stones, dt, eff) {
   const n = 4;
   const h = dt / n;
   for (let k = 0; k < n; k++) {
     for (const s of stones) {
       const sp = Math.hypot(s.vx, s.vy);
       if (sp <= 0) continue;
-      const sw = sweeping && s.thrown;
-      if (s.curl) {
-        const a = CURL_K * (sw ? 0.5 : 1) * (0.4 + 0.6 * (1 - Math.min(1, sp / VMAX)));
-        // 進む向きに対して直角（curl が + なら右）へ曲げる
-        const px = -s.vy / sp, py = s.vx / sp;
-        s.vx += px * s.curl * a * h;
-        s.vy += py * s.curl * a * h;
+      const e = eff && s.thrown ? eff : null;
+      if (e && e.curl) {
+        const a = PRESS_CURL * (0.4 + 0.6 * (1 - Math.min(1, sp / VMAX)));
+        // 進む向きに対して直角、画面の左右（curl が + なら右）へ曲げる
+        let px = -s.vy / sp, py = s.vx / sp;
+        if (px < 0) { px = -px; py = -py; }
+        s.vx += px * e.curl * a * h;
+        s.vy += py * e.curl * a * h;
       }
       const sp2 = Math.hypot(s.vx, s.vy);
-      const ns = Math.max(0, sp2 - (sw ? DEC_SWEEP : DEC) * h);
+      const ns = Math.max(0, sp2 - decOf(e) * h);
       s.vx *= sp2 > 0 ? ns / sp2 : 0;
       s.vy *= sp2 > 0 ? ns / sp2 : 0;
       s.x += s.vx * h;
@@ -85,6 +116,7 @@ function step(stones, dt, sweeping) {
           const jm = ((1 + E) / 2) * rel;
           a.vx -= jm * nx; a.vy -= jm * ny; b.vx += jm * nx; b.vy += jm * ny;
           a.curl = 0; b.curl = 0; a.hit = true; b.hit = true;
+          HITS.push({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, v: rel }); // 演出用の記録だけ
         }
       }
     }
@@ -105,25 +137,25 @@ function cpuPlan(stones) {
   const h = houseOrder(stones);
   let tx, ty, v;
   if (h.length && h[0].team === 'me') {
-    tx = h[0].x; ty = h[0].y; v = 34;
-  } else if (h.length && h[0].team === 'cpu' && Math.random() < 0.4) {
+    tx = h[0].x; ty = h[0].y; v = CPU_TAKEOUT_SPEED;
+  } else if (h.length && h[0].team === 'cpu' && Math.random() < CPU_GUARD_RATE) {
     tx = HX + (Math.random() - 0.5) * 6; ty = HY + 16; // ガードを置く
     v = Math.sqrt(2 * DEC * Math.hypot(tx - RX, ty - RY));
   } else {
-    tx = HX + (Math.random() - 0.5) * 4; ty = HY + (Math.random() - 0.5) * 4;
+    tx = HX + (Math.random() - 0.5) * CPU_TARGET_SPREAD; ty = HY + (Math.random() - 0.5) * CPU_TARGET_SPREAD;
     v = Math.sqrt(2 * DEC * Math.hypot(tx - RX, ty - RY));
   }
-  const ang = Math.atan2(ty - RY, tx - RX) + (Math.random() - 0.5) * 0.045;
-  v *= 1 + (Math.random() - 0.5) * 0.07;
+  const ang = Math.atan2(ty - RY, tx - RX) + (Math.random() - 0.5) * CPU_AIM_SPREAD;
+  v *= 1 + (Math.random() - 0.5) * CPU_SPEED_SPREAD;
   return { vx: Math.cos(ang) * v, vy: Math.sin(ang) * v };
 }
 
 // 投げ方で性格診断（上から順に当てはまったものになる）
-// 各投：p 強さ、aim 狙う秒数、curl 曲げた向き、sweep スイープ秒数、hit 他のストーンに当てた、house ハウスに残った、out 奥か横へ出た、short ホッグライン手前
+// 各投：p 強さ、aim 狙う秒数、curl 主に押した側（-1 左 / 0 / 1 右）、press 押して操った秒数、hit 他のストーンに当てた、house ハウスに残った、out 奥か横へ出た、short ホッグライン手前
 const TYPES = [
-  { name: '熱血スイーパー', emoji: '🧹', test: (m) => m.sweep >= 1.5,
-    text: 'すべっている間、全力でこすり続けました。最後まであきらめずに力を出し切る努力家です。',
-    en: ['Passionate Sweeper', 'You swept with everything you had. A hard worker who never gives up until the very end.'] },
+  { name: '粘りの操縦士', emoji: '🕹️', test: (m) => m.press >= 3,
+    text: 'すべっている間、ずっと押して石を操り続けました。最後まであきらめずに力を出し切る努力家です。',
+    en: ['Never-Give-Up Pilot', 'You kept pressing and steering the whole way. A hard worker who never gives up until the very end.'] },
   { name: '攻めのショットメーカー', emoji: '💥', test: (m) => m.hit >= 0.5,
     text: '相手のストーンにどんどん当てにいきました。待つより自分から動いて流れを変える、積極的な人です。',
     en: ['Aggressive Shot-Maker', "You kept going after the other stones. You don't wait around — you make your own momentum."] },
@@ -161,12 +193,17 @@ const T = {
     nextEnd: '次のエンドへ', seeResult: '試合結果を見る',
     win: '🏆 あなたの勝ち！', lose: 'CPU の勝ち', draw: '引き分け', sum: '計',
     record: (r) => `通算　${r.win} 勝 ${r.lose} 敗 ${r.draw} 分`, again: 'もう一試合',
-    left: '↺ 左へ曲げる', right: '↻ 右へ曲げる',
-    hintAim: '引っぱって離すと投げる（引く長さ＝強さ）。曲がる分だけ反対側をねらおう',
-    hintSweeping: '🧹 ゴシゴシ！ よくすべって、曲がりにくくなる',
-    hintSweep: '画面をこするとスイープ（遠くまで、まっすぐに）', hintCpu: 'CPU の番です',
+    hintAim: '引っぱって離すと投げる（引く長さ＝強さ）。投げた後、止めたい場所の左右を押して曲げて、先を押すと伸びて、手前を押すと止まる',
+    hintSteer: '投げた後、止めたい場所の左右を押して曲げて、先を押すと伸びて、手前を押すと止まる',
+    pressing: (parts) => `押している：${parts.join('・')}`,
+    pLeft: (n) => `← 左へ曲げる ${n}%`, pRight: (n) => `右へ曲げる → ${n}%`, pGlide: (n) => `伸ばす ${n}%`, pBrake: (n) => `止める ${n}%`,
+    hintCpu: 'CPU の番です',
+    near: (cm) => `中心まであと${cm}cm`,
+    share: '結果をXでシェア',
+    shareText: (res, a, b, type) =>
+      `${res === 'win' ? `カーリングでCPUに${a}-${b}で勝ち！` : res === 'lose' ? `カーリングでCPUに${a}-${b}で負け…` : `カーリングでCPUと${a}-${b}で引き分け。`}投げ方の性格診断は「${type}」でした\n${SHARE_URL}\n#カーリング #ブラウザゲーム`,
     power: (p) => `強さ ${p}%（縦の線がティーまで届く目安）`,
-    basis: (m) => `強さ ${Math.round(m.p * 100)}%・狙う時間 ${m.aim.toFixed(1)} 秒・スイープ ${m.sweep.toFixed(1)} 秒・当てた ${Math.round(m.hit * 100)}%・ハウスに残った ${Math.round(m.house * 100)}%（${m.n} 投）`,
+    basis: (m) => `強さ ${Math.round(m.p * 100)}%・狙う時間 ${m.aim.toFixed(1)} 秒・押した時間 ${m.press.toFixed(1)} 秒・当てた ${Math.round(m.hit * 100)}%・ハウスに残った ${Math.round(m.house * 100)}%（${m.n} 投）`,
     top: (n, t, k) => `これまで ${n} 試合でいちばん多いのは「${t}」（${k} 回）`,
   },
   en: {
@@ -178,12 +215,17 @@ const T = {
     nextEnd: 'Next end', seeResult: 'See results',
     win: '🏆 You win!', lose: 'CPU wins', draw: 'Draw', sum: 'Total',
     record: (r) => `Record　${r.win} W  ${r.lose} L  ${r.draw} D`, again: 'Play again',
-    left: '↺ Curl left', right: '↻ Curl right',
-    hintAim: 'Drag back and release to throw (longer drag = more power). Aim to the opposite side of the curl.',
-    hintSweeping: '🧹 Sweep! It slides farther and curls less',
-    hintSweep: 'Rub the screen to sweep (farther and straighter)', hintCpu: "CPU's turn",
+    hintAim: 'Drag back and release to throw (longer drag = more power). After throwing, press left or right of where you want it to stop to curl it, beyond that spot to make it slide farther, and in front of it to stop it.',
+    hintSteer: 'After throwing, press left or right of where you want it to stop to curl it, beyond that spot to make it slide farther, and in front of it to stop it.',
+    pressing: (parts) => `Pressing: ${parts.join(' · ')}`,
+    pLeft: (n) => `← Curl left ${n}%`, pRight: (n) => `Curl right → ${n}%`, pGlide: (n) => `Slide farther ${n}%`, pBrake: (n) => `Brake ${n}%`,
+    hintCpu: "CPU's turn",
+    near: (cm) => `${cm} cm from the center`,
+    share: 'Share on X',
+    shareText: (res, a, b, type) =>
+      `${res === 'win' ? `I beat the CPU ${a}-${b} at Curling!` : res === 'lose' ? `I lost to the CPU ${a}-${b} at Curling.` : `I tied the CPU ${a}-${b} at Curling.`} My throwing style: "${type}"\n${SHARE_URL}\n#カーリング #ブラウザゲーム`,
     power: (p) => `Power ${p}% (the red line reaches the tee)`,
-    basis: (m) => `Power ${Math.round(m.p * 100)}% · Aim ${m.aim.toFixed(1)}s · Sweep ${m.sweep.toFixed(1)}s · Hits ${Math.round(m.hit * 100)}% · In house ${Math.round(m.house * 100)}% (${m.n} throws)`,
+    basis: (m) => `Power ${Math.round(m.p * 100)}% · Aim ${m.aim.toFixed(1)}s · Pressed ${m.press.toFixed(1)}s · Hits ${Math.round(m.hit * 100)}% · In house ${Math.round(m.house * 100)}% (${m.n} throws)`,
     top: (n, t, k) => `Most common in your ${n} games: "${t}" (${k} times)`,
   },
 };
@@ -198,7 +240,7 @@ function diagnose(throws) {
   for (let i = 1; i < n; i++) if (throws[i].curl !== throws[i - 1].curl) switches++;
   const m = {
     n, switches,
-    p: avg((t) => t.p), aim: avg((t) => t.aim), sweep: avg((t) => t.sweep),
+    p: avg((t) => t.p), aim: avg((t) => t.aim), press: avg((t) => t.press),
     hit: avg((t) => (t.hit ? 1 : 0)), house: avg((t) => (t.house ? 1 : 0)),
     out: avg((t) => (t.out ? 1 : 0)), short: avg((t) => (t.short ? 1 : 0)),
   };
@@ -217,6 +259,30 @@ function Diag({ d, head, lang, L, top, rounds }) {
       {top && <Text style={st.diagTop}>{L.top(rounds, `${top.t.emoji} ${typeName(top.t, lang)}`, top.n)}</Text>}
     </View>
   );
+}
+
+// 出てくるときにポンと弾む
+function Pop({ children, style }) {
+  const a = useRef(new Animated.Value(0)).current;
+  useEffect(() => {
+    Animated.spring(a, { toValue: 1, friction: 5, tension: 160, useNativeDriver: false }).start();
+  }, []);
+  const scale = a.interpolate({ inputRange: [0, 1], outputRange: [0.55, 1] });
+  const opacity = a.interpolate({ inputRange: [0, 0.4], outputRange: [0, 1], extrapolate: 'clamp' });
+  return <Animated.View style={[style, { opacity, transform: [{ scale }] }]}>{children}</Animated.View>;
+}
+
+// X の文字数の数え方：URL は 23 字、日本語などの全角は 2 字
+function xLength(text) {
+  let n = 0;
+  for (const part of text.split(/(https?:\/\/\S+)/)) {
+    if (/^https?:\/\//.test(part)) { n += 23; continue; }
+    for (const ch of part) {
+      const c = ch.codePointAt(0);
+      n += c <= 0x10ff || (c >= 0x2000 && c <= 0x200d) || (c >= 0x2010 && c <= 0x201f) || (c >= 0x2032 && c <= 0x2037) ? 1 : 2;
+    }
+  }
+  return n;
 }
 
 function Stone({ s, mark }) {
@@ -244,15 +310,18 @@ export default function App() {
   const [phase, setPhase] = useState('aim'); // aim / moving / cpuWait / endResult / over
   const [endScores, setEndScores] = useState([]); // [{ me, cpu }]
   const [lastEnd, setLastEnd] = useState(null);
-  const [curl, setCurl] = useState(1);
   const [aim, setAim] = useState(null);
-  const [sweeping, setSweeping] = useState(false);
   const [record, setRecord] = useState({ win: 0, lose: 0, draw: 0 });
   const [, setTick] = useState(0);
-  const sweepAt = useRef(0);
+  const press = useRef(null); // いま押している位置（シートの座標）。押していなければ null
+  const sheet = useRef(null);
   const myThrows = useRef([]); // 自分の投石の記録（性格診断用）
   const endStart = useRef(0); // このエンドの最初の記録が何番目か
   const curRec = useRef(null); // いますべっている自分の投石の記録
+  const lastStone = useRef(null); // 最後に投げたストーン（止まったら中心までの距離を出す）
+  const prevShot = useRef(null); // 前の投石が止まったときの No.1 ストーン
+  const fx = useRef({ stopUntil: 0, shake: null, parts: [], glow: null }); // 演出
+  const [near, setNear] = useState(null); // { team, cm, x, y }
   const [gameDiag, setGameDiag] = useState(null);
   const thrower = turn % 2 === 0 ? first : other(first);
 
@@ -260,9 +329,46 @@ export default function App() {
     AsyncStorage.getItem(KEY).then((s) => { if (s) setRecord(JSON.parse(s)); }).catch(() => {});
   }, []);
 
-  const throwStone = (team, vx, vy, c) => {
-    const s = { team, x: RX, y: RY, vx, vy, curl: c, thrown: true, hit: false };
+  // 演出（氷の粒・揺れ・光）を動かす
+  useEffect(() => {
+    let raf;
+    let last = null;
+    const f = (t) => {
+      const dt = last == null ? 1 / 60 : Math.min(0.05, (t - last) / 1000);
+      last = t;
+      const F = fx.current;
+      let active = false;
+      if (F.parts.length) {
+        for (const p of F.parts) { p.x += p.vx * dt; p.y += p.vy * dt; p.vx *= 1 - 3 * dt; p.vy *= 1 - 3 * dt; p.life -= dt; }
+        F.parts = F.parts.filter((p) => p.life > 0);
+        active = true;
+      }
+      const now = performance.now();
+      if (F.shake && now - F.shake.t0 > 260) F.shake = null;
+      if (F.glow && now - F.glow.t0 > 1100) F.glow = null;
+      if (F.shake || F.glow || press.current) active = true;
+      if (active) setTick((x) => x + 1);
+      raf = requestAnimationFrame(f);
+    };
+    raf = requestAnimationFrame(f);
+    return () => cancelAnimationFrame(raf);
+  }, []);
+
+  const spray = (x, y, n, speed, color) => {
+    const F = fx.current;
+    for (let i = 0; i < n; i++) {
+      const a = Math.random() * Math.PI * 2, v = speed * (0.4 + Math.random() * 0.8);
+      const life = 0.35 + Math.random() * 0.35;
+      F.parts.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, life, max: life, r: 0.22 + Math.random() * 0.3, color });
+    }
+    if (F.parts.length > 120) F.parts.splice(0, F.parts.length - 120);
+  };
+
+  const throwStone = (team, vx, vy) => {
+    const s = { team, x: RX, y: RY, vx, vy, curl: 0, thrown: true, hit: false };
     stones.current.push(s);
+    lastStone.current = s;
+    setNear(null);
     setPhase('moving');
     return s;
   };
@@ -272,7 +378,7 @@ export default function App() {
     if (phase !== 'cpuWait') return;
     const t = setTimeout(() => {
       const p = cpuPlan(stones.current);
-      throwStone('cpu', p.vx, p.vy, 0);
+      throwStone('cpu', p.vx, p.vy);
     }, 1000);
     return () => clearTimeout(t);
   }, [phase]);
@@ -285,25 +391,50 @@ export default function App() {
     const f = (t) => {
       const dt = last == null ? 1 / 60 : Math.min(0.033, (t - last) / 1000);
       last = t;
-      const sw = thrower === 'me' && Date.now() - sweepAt.current < 160;
-      setSweeping(sw);
-      if (sw && curRec.current) curRec.current.sweep += dt;
-      const moving = step(stones.current, dt, sw);
+      const now = performance.now();
+      const F = fx.current;
+      if (now < F.stopUntil) { setTick((x) => x + 1); raf = requestAnimationFrame(f); return; } // ヒットストップ
+      const eff = thrower === 'me' ? pressEffect(press.current) : null;
+      const rec = curRec.current;
+      if (eff && rec) { rec.press += dt; rec.side += eff.curl * dt; }
+      HITS.length = 0;
+      const moving = step(stones.current, dt, eff);
+      // 押している間は、投げたストーンのうしろに氷の粒が舞う
+      if (eff) {
+        for (const s of stones.current) {
+          if (s.thrown && (s.vx || s.vy) && Math.random() < 0.5) {
+            spray(s.x, s.y + R * 0.9, 1, 3, eff.brake > 0.05 ? '#F3B7B9' : eff.glide > 0.05 ? '#A9CBEA' : '#BFE3CB');
+          }
+        }
+      }
+      const big = HITS.filter((h) => h.v > 1);
+      if (big.length) {
+        const hv = Math.max(...big.map((h) => h.v));
+        F.stopUntil = now + HITSTOP_MS;
+        F.shake = { t0: now + HITSTOP_MS, amp: Math.min(5, 1.5 + hv * 0.15) };
+        for (const h of big) spray(h.x, h.y, 14, 8 + hv * 0.4, '#A9CBEA');
+      }
       setTick((x) => x + 1);
       if (moving) { raf = requestAnimationFrame(f); return; }
       // 全部止まった：ホッグラインを越えなかった投石は除外
       stones.current.forEach((s) => { if (s.thrown && !s.hit && s.y - R > HOG) s.short = true; });
       stones.current = stones.current.filter((s) => !s.short);
-      const rec = curRec.current;
       if (rec) {
         const s = rec.stone;
         rec.hit = !!s.hit; rec.out = !!s.out; rec.short = !!s.short;
         rec.house = !s.out && !s.short && distH(s) <= HOUSE[0] + R;
+        rec.curl = rec.side < -0.2 ? -1 : rec.side > 0.2 ? 1 : 0;
         delete rec.stone;
         curRec.current = null;
       }
+      // 止まったストーンの中心までの距離
+      const ls = lastStone.current;
+      if (ls && stones.current.includes(ls)) setNear({ team: ls.team, cm: Math.round(distH(ls) * CM_PER_UNIT), x: ls.x, y: ls.y });
+      // No.1 ストーンが入れ替わったら光らせる
+      const shotNow = houseOrder(stones.current)[0] || null;
+      if (shotNow && shotNow !== prevShot.current) F.glow = { s: shotNow, t0: performance.now() };
+      prevShot.current = shotNow;
       stones.current.forEach((s) => { s.thrown = false; s.curl = 0; });
-      setSweeping(false);
       const nt = turn + 1;
       if (nt >= PER * 2) {
         const r = scoreEnd(stones.current);
@@ -322,36 +453,53 @@ export default function App() {
     return () => cancelAnimationFrame(raf);
   }, [phase]);
 
+  // 止まったら押しているのは終わり
+  useEffect(() => { if (phase !== 'moving') press.current = null; }, [phase]);
+
   const ctl = useRef({});
   ctl.current.canAim = phase === 'aim' && thrower === 'me';
-  ctl.current.canSweep = phase === 'moving' && thrower === 'me';
+  ctl.current.canSteer = phase === 'moving' && thrower === 'me';
   ctl.current.release = (dx, dy) => {
     const len = Math.hypot(dx, dy);
     const p = Math.min(len, MAXDRAG) / MAXDRAG;
     if (p < 0.05 || dy / len < 0.3) return; // 弱すぎ・前に向いていないときは投げない
     const v = VMIN + (VMAX - VMIN) * p;
-    const s = throwStone('me', (-dx / len) * v, (-dy / len) * v, curl);
-    const rec = { p, aim: (Date.now() - (ctl.current.t0 || Date.now())) / 1000, curl, sweep: 0, stone: s };
+    const s = throwStone('me', (-dx / len) * v, (-dy / len) * v);
+    const rec = { p, aim: (Date.now() - (ctl.current.t0 || Date.now())) / 1000, curl: 0, side: 0, press: 0, stone: s };
     myThrows.current.push(rec);
     curRec.current = rec;
+  };
+  // 押した点 → シートの座標（マウスでもタッチでも同じ）
+  ctl.current.pressAt = (e) => {
+    const n = e.nativeEvent;
+    let lx = n.locationX, ly = n.locationY;
+    const el = sheet.current;
+    if (Platform.OS === 'web' && el && el.getBoundingClientRect) {
+      const r = el.getBoundingClientRect();
+      lx = n.pageX - r.left - (window.scrollX || 0);
+      ly = n.pageY - r.top - (window.scrollY || 0);
+    }
+    press.current = { x: (lx / VW) * CW, y: (ly / VH) * CH };
   };
 
   const pan = useRef(
     PanResponder.create({
       onStartShouldSetPanResponder: () => true,
-      onPanResponderGrant: () => {
+      onPanResponderTerminationRequest: () => false,
+      onPanResponderGrant: (e) => {
         ctl.current.aiming = ctl.current.canAim;
         if (ctl.current.aiming) { ctl.current.t0 = Date.now(); setAim({ dx: 0, dy: 0 }); }
-        if (ctl.current.canSweep) sweepAt.current = Date.now();
+        else if (ctl.current.canSteer) ctl.current.pressAt(e);
       },
       onPanResponderMove: (e, g) => {
         if (ctl.current.aiming) setAim({ dx: g.dx, dy: g.dy });
-        else if (ctl.current.canSweep) sweepAt.current = Date.now();
+        else if (ctl.current.canSteer) ctl.current.pressAt(e);
       },
       onPanResponderRelease: (e, g) => {
+        press.current = null;
         if (ctl.current.aiming) { ctl.current.aiming = false; setAim(null); ctl.current.release(g.dx, g.dy); }
       },
-      onPanResponderTerminate: () => { ctl.current.aiming = false; setAim(null); },
+      onPanResponderTerminate: () => { press.current = null; ctl.current.aiming = false; setAim(null); },
     })
   ).current;
 
@@ -364,8 +512,9 @@ export default function App() {
       const types = { ...(record.types || {}) };
       if (gd) {
         types[gd.t.name] = (types[gd.t.name] || 0) + 1;
-        const top = Object.entries(types).sort((a, b) => b[1] - a[1])[0];
-        gd.top = top[1] >= 2 ? { t: TYPES.find((x) => x.name === top[0]), n: top[1] } : null;
+        // 前の版のタイプ名（もう無いもの）は数えない
+        const top = Object.entries(types).filter(([k]) => TYPES.some((x) => x.name === k)).sort((a, b) => b[1] - a[1])[0];
+        gd.top = top && top[1] >= 2 ? { t: TYPES.find((x) => x.name === top[0]), n: top[1] } : null;
       }
       setGameDiag(gd);
       const nr = { ...record, [res]: record[res] + 1, types };
@@ -377,6 +526,9 @@ export default function App() {
     // 点を取ったチームが次のエンドで先に投げる（点が入らなければそのまま）
     const nf = lastEnd && lastEnd.team ? lastEnd.team : first;
     stones.current = [];
+    prevShot.current = null;
+    lastStone.current = null;
+    setNear(null);
     endStart.current = myThrows.current.length;
     setFirst(nf);
     setTurn(0);
@@ -389,6 +541,9 @@ export default function App() {
     myThrows.current = [];
     endStart.current = 0;
     curRec.current = null;
+    prevShot.current = null;
+    lastStone.current = null;
+    setNear(null);
     setGameDiag(null);
     setEndScores([]);
     setLastEnd(null);
@@ -420,10 +575,42 @@ export default function App() {
     }
   }
 
+  // 押している所の目印と、いま効いていること
+  const pr = phase === 'moving' && thrower === 'me' ? press.current : null;
+  const eff = pressEffect(pr);
   let hint = '';
   if (phase === 'aim') hint = L.hintAim;
-  else if (phase === 'moving' && thrower === 'me') hint = sweeping ? L.hintSweeping : L.hintSweep;
-  else if (phase === 'cpuWait' || phase === 'moving') hint = L.hintCpu;
+  else if (phase === 'moving' && thrower === 'me') {
+    if (eff) {
+      const parts = [];
+      const pc = (v) => Math.round(Math.abs(v) * 100);
+      if (pc(eff.curl) >= 5) parts.push(eff.curl < 0 ? L.pLeft(pc(eff.curl)) : L.pRight(pc(eff.curl)));
+      if (pc(eff.glide) >= 5) parts.push(L.pGlide(pc(eff.glide)));
+      if (pc(eff.brake) >= 5) parts.push(L.pBrake(pc(eff.brake)));
+      hint = parts.length ? L.pressing(parts) : L.hintSteer;
+    } else hint = L.hintSteer;
+  } else if (phase === 'cpuWait' || phase === 'moving') hint = L.hintCpu;
+
+  const now = performance.now();
+  const F = fx.current;
+  let shakeX = 0, shakeY = 0;
+  if (F.shake && now >= F.shake.t0) {
+    const k = 1 - (now - F.shake.t0) / 260;
+    shakeX = Math.sin(now / 17) * F.shake.amp * k;
+    shakeY = Math.cos(now / 23) * F.shake.amp * k * 0.6;
+  }
+  const glow = F.glow ? { s: F.glow.s, k: Math.min(1, (now - F.glow.t0) / 1100) } : null;
+  const pulse = 0.5 + 0.5 * Math.sin(now / 120);
+  const markColor = eff ? (eff.brake > 0.05 ? '#D6343A' : eff.glide > 0.05 ? '#2E6FC4' : '#16A34A') : '#16A34A';
+
+  // シェア
+  let shareUrl = null, shareText = '';
+  if (phase === 'over') {
+    const res = totals.me > totals.cpu ? 'win' : totals.me < totals.cpu ? 'lose' : 'draw';
+    shareText = L.shareText(res, totals.me, totals.cpu, gameDiag ? typeName(gameDiag.t, lang) : '-');
+    if (xLength(shareText) > 280) shareText = `${SHARE_URL}\n#カーリング #ブラウザゲーム`; // 念のため（ふつうは 100 字ほど）
+    shareUrl = `https://twitter.com/intent/tweet?text=${encodeURIComponent(shareText)}`;
+  }
 
   return (
     <View style={st.root}>
@@ -440,8 +627,8 @@ export default function App() {
         </Text>
       </View>
 
-      <View style={{ width: VW, height: VH }} {...pan.panHandlers}>
-        <View pointerEvents="none" style={StyleSheet.absoluteFill}>
+      <View ref={sheet} style={{ width: VW, height: VH }} {...(phase === 'over' ? {} : pan.panHandlers)}>
+        <View pointerEvents="none" style={[StyleSheet.absoluteFill, { transform: [{ translateX: shakeX }, { translateY: shakeY }] }]}>
           <Svg width={VW} height={VH} viewBox={`0 0 ${CW} ${CH}`}>
             <Rect x={0} y={0} width={CW} height={CH} fill="#EEF5FB" />
             <Circle cx={HX} cy={HY} r={HOUSE[0]} fill="#2E6FC4" />
@@ -458,20 +645,42 @@ export default function App() {
             )}
             {phase === 'aim' && <Stone s={{ team: 'me', x: RX, y: RY }} />}
             {phase === 'cpuWait' && <Stone s={{ team: 'cpu', x: RX, y: RY }} />}
-            {stones.current.map((s, i) => <Stone key={i} s={s} mark={shot === s} />)}
-            {sweeping && stones.current.filter((s) => s.thrown).map((s, i) => (
-              <G key={`sw${i}`}>
-                <Line x1={s.x - 2.2} y1={s.y - 3} x2={s.x + 2.2} y2={s.y - 3.4} stroke="#7A4E2D" strokeWidth={0.5} strokeLinecap="round" />
-                <Line x1={s.x - 2.2} y1={s.y - 4.2} x2={s.x + 2.2} y2={s.y - 3.8} stroke="#7A4E2D" strokeWidth={0.5} strokeLinecap="round" />
+            {glow && (
+              <G>
+                <Circle cx={glow.s.x} cy={glow.s.y} r={R + 0.6 + glow.k * 4} fill="none" stroke="#FFD23F" strokeWidth={0.7 * (1 - glow.k) + 0.05} opacity={1 - glow.k} />
+                <Circle cx={glow.s.x} cy={glow.s.y} r={R + 1.6} fill="#FFE98A" opacity={0.55 * (1 - glow.k)} />
               </G>
+            )}
+            {stones.current.map((s, i) => <Stone key={i} s={s} mark={shot === s} />)}
+            {F.parts.map((p, i) => (
+              <Circle key={`p${i}`} cx={p.x} cy={p.y} r={p.r} fill={p.color} stroke="#FFFFFF" strokeWidth={0.06} opacity={Math.max(0, p.life / p.max)} />
             ))}
+            {pr && (
+              <G>
+                <Line x1={HX} y1={HY} x2={pr.x} y2={pr.y} stroke={markColor} strokeWidth={0.15} strokeDasharray="0.6,0.6" opacity={0.6} />
+                <Circle cx={pr.x} cy={pr.y} r={2.6 + pulse * 0.8} fill={markColor} opacity={0.18} />
+                <Circle cx={pr.x} cy={pr.y} r={1.8} fill="none" stroke={markColor} strokeWidth={0.35} />
+                <Circle cx={pr.x} cy={pr.y} r={0.5} fill={markColor} />
+                {Math.abs(eff.curl) >= 0.05 && (
+                  <Line x1={pr.x} y1={pr.y} x2={pr.x + eff.curl * 5} y2={pr.y} stroke={markColor} strokeWidth={0.45} strokeLinecap="round" />
+                )}
+              </G>
+            )}
             <Rect x={0} y={0} width={CW} height={CH} fill="none" stroke="#8EA3B8" strokeWidth={0.5} />
           </Svg>
         </View>
 
+        {near && phase !== 'endResult' && phase !== 'over' && (
+          <View pointerEvents="none" style={[st.near, { left: Math.max(0, Math.min(VW - 170, (near.x / CW) * VW - 85)), top: Math.max(4, (near.y / CH) * VH - 34) }]}>
+            <Pop key={`${near.x},${near.y}`} style={[st.nearPill, { borderColor: near.team === 'me' ? '#D63031' : '#B98900' }]}>
+              <Text numberOfLines={1} style={[st.nearText, { color: near.team === 'me' ? '#D63031' : '#9C7400' }]}>{L.near(near.cm)}</Text>
+            </Pop>
+          </View>
+        )}
+
         {phase === 'endResult' && lastEnd && (
           <View style={[st.overlay, st.overlayLow]}>
-            <View style={st.card}>
+            <Pop style={st.card}>
               <Text style={st.cardHead}>{L.endOver(endIdx + 1)}</Text>
               <Text style={[st.cardBig, { color: lastEnd.team === 'me' ? '#D63031' : lastEnd.team === 'cpu' ? '#B98900' : '#333' }]}>
                 {L.endPts(lastEnd.team, lastEnd.pts)}
@@ -481,13 +690,13 @@ export default function App() {
               <Pressable style={st.btn} onPress={nextEnd}>
                 <Text style={st.btnText}>{endIdx + 1 < ENDS ? L.nextEnd : L.seeResult}</Text>
               </Pressable>
-            </View>
+            </Pop>
           </View>
         )}
 
         {phase === 'over' && (
-          <View style={st.overlay}>
-            <View style={st.card}>
+          <ScrollView style={st.overlayScroll} contentContainerStyle={st.overlayScrollIn}>
+            <Pop style={st.card}>
               <Text style={[st.cardBig, { color: totals.me > totals.cpu ? '#D63031' : '#333' }]}>
                 {totals.me > totals.cpu ? L.win : totals.me < totals.cpu ? L.lose : L.draw}
               </Text>
@@ -501,21 +710,21 @@ export default function App() {
               <Diag d={gameDiag} head={L.gameHead} lang={lang} L={L} top={gameDiag && gameDiag.top} rounds={record.win + record.lose + record.draw} />
               <Text style={st.cardSmall}>{L.record(record)}</Text>
               <Pressable style={st.btn} onPress={restart}><Text style={st.btnText}>{L.again}</Text></Pressable>
-            </View>
-          </View>
+              {shareUrl && (
+                <Text
+                  style={[st.btn, st.btnText, st.shareBtn]}
+                  href={shareUrl}
+                  hrefAttrs={{ target: '_blank', rel: 'noopener noreferrer' }}
+                  onPress={Platform.OS === 'web' ? undefined : () => Linking.openURL(shareUrl)}
+                >
+                  {L.share}
+                </Text>
+              )}
+            </Pop>
+          </ScrollView>
         )}
       </View>
 
-      {phase === 'aim' && (
-        <View style={st.curlRow}>
-          <Pressable style={[st.curlBtn, curl === -1 && st.curlOn]} onPress={() => setCurl(-1)}>
-            <Text style={[st.curlText, curl === -1 && st.curlTextOn]}>{L.left}</Text>
-          </Pressable>
-          <Pressable style={[st.curlBtn, curl === 1 && st.curlOn]} onPress={() => setCurl(1)}>
-            <Text style={[st.curlText, curl === 1 && st.curlTextOn]}>{L.right}</Text>
-          </Pressable>
-        </View>
-      )}
       {aimInfo && (
         <View style={st.meter}>
           <View style={[st.meterFill, { width: `${aimInfo.p * 100}%` }]} />
@@ -532,11 +741,12 @@ const st = StyleSheet.create({
   head: { alignItems: 'center', marginBottom: 6 },
   headBig: { fontSize: 22, fontWeight: 'bold' },
   headSmall: { fontSize: 13, color: '#33414F', marginTop: 2 },
-  curlRow: { flexDirection: 'row', marginTop: 8 },
-  curlBtn: { borderWidth: 1, borderColor: '#8EA3B8', borderRadius: 18, paddingVertical: 7, paddingHorizontal: 14, marginHorizontal: 5, backgroundColor: '#FFF' },
-  curlOn: { backgroundColor: '#2E6FC4', borderColor: '#2E6FC4' },
-  curlText: { fontSize: 14, color: '#33414F' },
-  curlTextOn: { color: '#FFF', fontWeight: 'bold' },
+  near: { position: 'absolute', width: 170, alignItems: 'center' },
+  nearPill: { backgroundColor: 'rgba(255,255,255,0.92)', borderWidth: 1.5, borderRadius: 12, paddingVertical: 3, paddingHorizontal: 8 },
+  nearText: { fontSize: 12, fontWeight: 'bold' },
+  shareBtn: { marginTop: 10, backgroundColor: '#111', paddingVertical: 9, paddingHorizontal: 16, fontSize: 15, textAlign: 'center', textDecorationLine: 'none' },
+  overlayScroll: { ...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(0,0,0,0.3)' }, // 結果が長いときは中でスクロール
+  overlayScrollIn: { flexGrow: 1, alignItems: 'center', justifyContent: 'center', padding: 10 },
   meter: { width: VW, height: 10, backgroundColor: '#FFF', borderRadius: 5, marginTop: 8, overflow: 'hidden' },
   meterFill: { height: '100%', backgroundColor: '#16A34A' },
   meterTick: { position: 'absolute', top: 0, bottom: 0, width: 2, backgroundColor: '#C0392B' },
