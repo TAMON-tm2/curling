@@ -1,7 +1,7 @@
 // カーリング：CPU と 3 エンド対戦。引っぱってまっすぐ投げ、すべっている間は押す位置で曲げる・伸ばす・止める
 import React, { useEffect, useRef, useState } from 'react';
 import { Animated, Dimensions, Linking, PanResponder, Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
-import Svg, { Circle, G, Line, Rect } from 'react-native-svg';
+import Svg, { Circle, G, Line, Polygon, Rect } from 'react-native-svg';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { StatusBar } from 'expo-status-bar';
 import { LangToggle, useDocTitle, useLang } from './lang';
@@ -43,6 +43,14 @@ const VMAX = 38;
 const MAXDRAG = 150; // いちばん強く投げるのに引っぱる長さ（画面の点）
 const ENDS = 3;
 const PER = 4; // 1 エンドに 1 チームが投げる数
+// 障害物（動かない岩）とラッキーアイテム（すり抜ける星）
+const OBS_E = 0.8; // 障害物に当たったときの反発
+const OBS_R_MIN = 1.6; // ランダムに出る障害物の半径（1.6〜2.0）
+const OBS_R_MAX = 2.0;
+const OBS_PLACE_R = 1.8; // 置いた障害物の半径
+const ITEM_R = 1.5; // 星の半径（石の中心がこれ＋R 以内を通ったら取る）
+const TAP_PX = 8; // これより動かさずに離したら「タップ」
+const PLACE_NEAR_THROW = 8; // 投げる位置からこれより近くには置けない
 const P_TEE = (Math.sqrt(2 * DEC * (RY - HY)) - VMIN) / (VMAX - VMIN); // ティーまでちょうど届く強さ
 
 const scr = Dimensions.get('window');
@@ -81,8 +89,58 @@ const decOf = (eff) => (eff ? DEC * (1 - PRESS_GLIDE * eff.glide + PRESS_BRAKE *
 
 const HITS = []; // ぶつかった場所と強さ（演出用。物理には使わない）
 
-// 1 コマ進める。eff：押している効き方（投げたばかりのストーンにだけ効く）。返り値：まだ動いているか
-function step(stones, dt, eff) {
+// 置ける場所か（シートの中・投げる位置から離れている・ハウスの中心／石／ほかの障害物／星に重ならない）
+function canPlace(x, y, r, stones, obs, item) {
+  if (x < r || x > CW - r || y < BACK + r || y > CH - r) return false;
+  if (Math.hypot(x - RX, y - RY) < PLACE_NEAR_THROW) return false;
+  if (Math.hypot(x - HX, y - HY) < HOUSE[2] + r) return false;
+  if (stones.some((s) => Math.hypot(x - s.x, y - s.y) < R + r + 0.3)) return false;
+  if (obs.some((o) => Math.hypot(x - o.x, y - o.y) < o.r + r + 0.3)) return false;
+  if (item && Math.hypot(x - item.x, y - item.y) < item.r + r) return false;
+  return true;
+}
+
+// エンドの始めの障害物（1〜2 個）と星（1 個）をランダムに置く
+function makeField() {
+  const rnd = (a, b) => a + Math.random() * (b - a);
+  const obs = [];
+  const n = Math.random() < 0.5 ? 1 : 2;
+  for (let k = 0; k < 300 && obs.length < n; k++) {
+    const r = rnd(OBS_R_MIN, OBS_R_MAX), x = rnd(5, 31), y = rnd(34, 64);
+    if (Math.hypot(x - HX, y - HY) < HOUSE[0] + r || Math.hypot(x - RX, y - RY) < 10) continue;
+    if (obs.some((o) => Math.hypot(x - o.x, y - o.y) < o.r + r + 2 * R + 1)) continue; // 間を石が通れるくらい離す
+    obs.push({ x, y, r });
+  }
+  let item = null;
+  for (let k = 0; k < 300 && !item; k++) {
+    const x = rnd(5, 31), y = rnd(36, 66);
+    if (Math.hypot(x - RX, y - RY) < 10) continue;
+    if (obs.some((o) => Math.hypot(x - o.x, y - o.y) < o.r + ITEM_R + 2 * R)) continue;
+    item = { x, y, r: ITEM_R, ph: Math.random() * 6 };
+  }
+  return { obs, item };
+}
+
+// 動かない円（障害物）とストーンの衝突。石どうしの衝突とは別に、毎コマの最後に調べる
+function collideObs(stones, obs) {
+  for (const o of obs) {
+    for (const s of stones) {
+      const dx = s.x - o.x, dy = s.y - o.y, d = Math.hypot(dx, dy);
+      if (d >= o.r + R || d < 1e-6) continue;
+      const nx = dx / d, ny = dy / d;
+      s.x = o.x + nx * (o.r + R); s.y = o.y + ny * (o.r + R); // 重なった分だけ外へ戻す
+      const vn = s.vx * nx + s.vy * ny;
+      if (vn < 0) {
+        s.vx -= (1 + OBS_E) * vn * nx; s.vy -= (1 + OBS_E) * vn * ny;
+        s.curl = 0; s.bumped = true;
+        HITS.push({ x: o.x + nx * o.r, y: o.y + ny * o.r, v: -vn }); // 演出用の記録だけ
+      }
+    }
+  }
+}
+
+// 1 コマ進める。eff：押している効き方（投げたばかりのストーンにだけ効く）。field：{ obs, item, canPick(team) }。返り値：まだ動いているか
+function step(stones, dt, eff, field) {
   const n = 4;
   const h = dt / n;
   for (let k = 0; k < n; k++) {
@@ -122,6 +180,16 @@ function step(stones, dt, eff) {
         }
       }
     }
+    if (field) {
+      collideObs(stones, field.obs);
+      // 星は当たり判定なし：動いている石の中心が近くを通ったら、その石のチームが取る（石はそのまま進む）
+      const it = field.item;
+      if (it && !it.taken) {
+        for (const s of stones) {
+          if ((s.vx || s.vy) && Math.hypot(s.x - it.x, s.y - it.y) <= it.r + R && field.canPick(s.team)) { it.taken = s.team; break; }
+        }
+      }
+    }
     for (const s of stones) {
       if (s.x - R < 0 || s.x + R > CW || s.y + R < BACK || s.y > CH) s.out = true;
     }
@@ -135,7 +203,16 @@ function step(stones, dt, eff) {
 }
 
 // CPU の作戦：相手が一番ならはじき出す、そうでなければハウスの中心へ
-function cpuPlan(stones) {
+// 投げる位置から (tx, ty) までのまっすぐな道に障害物があるか
+function blocked(tx, ty, obs) {
+  const ax = tx - RX, ay = ty - RY, L2 = ax * ax + ay * ay || 1;
+  return obs.some((o) => {
+    const t = Math.max(0, Math.min(1, ((o.x - RX) * ax + (o.y - RY) * ay) / L2));
+    return Math.hypot(RX + ax * t - o.x, RY + ay * t - o.y) < o.r + R + 0.3;
+  });
+}
+
+function cpuPlan(stones, obs = []) {
   const h = houseOrder(stones);
   let tx, ty, v;
   if (h.length && h[0].team === 'me') {
@@ -146,6 +223,11 @@ function cpuPlan(stones) {
   } else {
     tx = HX + (Math.random() - 0.5) * CPU_TARGET_SPREAD; ty = HY + (Math.random() - 0.5) * CPU_TARGET_SPREAD;
     v = Math.sqrt(2 * DEC * Math.hypot(tx - RX, ty - RY));
+  }
+  // 障害物にまっすぐ当たる道なら、ねらう点を少し横にずらす
+  if (blocked(tx, ty, obs)) {
+    const dx = [2, -2, 4, -4, 6, -6].find((d) => !blocked(tx + d, ty, obs));
+    if (dx !== undefined) tx += dx;
   }
   const ang = Math.atan2(ty - RY, tx - RX) + (Math.random() - 0.5) * CPU_AIM_SPREAD;
   v *= 1 + (Math.random() - 0.5) * CPU_SPEED_SPREAD;
@@ -207,6 +289,11 @@ const T = {
     power: (p) => `強さ ${p}%（縦の線がティーまで届く目安）`,
     basis: (m) => `強さ ${Math.round(m.p * 100)}%・狙う時間 ${m.aim.toFixed(1)} 秒・押した時間 ${m.press.toFixed(1)} 秒・当てた ${Math.round(m.hit * 100)}%・ハウスに残った ${Math.round(m.house * 100)}%（${m.n} 投）`,
     top: (n, t, k) => `これまで ${n} 試合でいちばん多いのは「${t}」（${k} 回）`,
+    hintTap: '★ 盤面を軽くタップすると、そこに障害物を置ける。',
+    lucky: (team) => (team === 'me' ? 'ラッキー！' : 'CPU がラッキー！'),
+    hold: (team) => `★ ${team === 'me' ? 'あなた' : 'CPU'}：障害物 1`,
+    cantPlace: 'ここには置けません',
+    cpuPlaced: 'CPU が障害物を置いた',
   },
   en: {
     docTitle: 'Curling | 3 ends vs. the CPU',
@@ -229,6 +316,11 @@ const T = {
     power: (p) => `Power ${p}% (the red line reaches the tee)`,
     basis: (m) => `Power ${Math.round(m.p * 100)}% · Aim ${m.aim.toFixed(1)}s · Pressed ${m.press.toFixed(1)}s · Hits ${Math.round(m.hit * 100)}% · In house ${Math.round(m.house * 100)}% (${m.n} throws)`,
     top: (n, t, k) => `Most common in your ${n} games: "${t}" (${k} times)`,
+    hintTap: '★ Tap the sheet to place an obstacle there. ',
+    lucky: (team) => (team === 'me' ? 'Lucky!' : 'CPU got lucky!'),
+    hold: (team) => `★ ${team === 'me' ? 'You' : 'CPU'}: 1 obstacle`,
+    cantPlace: "Can't place it here",
+    cpuPlaced: 'CPU placed an obstacle',
   },
 };
 const typeName = (t, lang) => (lang === 'en' ? t.en[0] : t.name);
@@ -301,6 +393,35 @@ function Stone({ s, mark }) {
   );
 }
 
+// 動かない灰色の岩
+function Rock({ o }) {
+  return (
+    <G>
+      <Circle cx={o.x + 0.3} cy={o.y + 0.35} r={o.r} fill="rgba(0,0,0,0.2)" />
+      <Circle cx={o.x} cy={o.y} r={o.r} fill="#7E858D" stroke="#4E545B" strokeWidth={0.22} />
+      <Circle cx={o.x - o.r * 0.3} cy={o.y - o.r * 0.32} r={o.r * 0.38} fill="#A3A9B0" />
+      <Circle cx={o.x + o.r * 0.35} cy={o.y + o.r * 0.3} r={o.r * 0.18} fill="#666C73" />
+    </G>
+  );
+}
+
+// 半透明でゆっくり脈打つ星（当たり判定なし）
+function Star({ it, now }) {
+  const k = 0.5 + 0.5 * Math.sin(now / 420 + it.ph);
+  const ro = it.r * (1 + 0.12 * k), ri = ro * 0.45;
+  const pts = [];
+  for (let i = 0; i < 10; i++) {
+    const a = -Math.PI / 2 + (i * Math.PI) / 5, rr = i % 2 ? ri : ro;
+    pts.push(`${(it.x + Math.cos(a) * rr).toFixed(3)},${(it.y + Math.sin(a) * rr).toFixed(3)}`);
+  }
+  return (
+    <G opacity={0.4 + 0.1 * k}>
+      <Circle cx={it.x} cy={it.y} r={ro * 1.15} fill="#FFE98A" opacity={0.5} />
+      <Polygon points={pts.join(' ')} fill="#FFC21A" stroke="#D19A00" strokeWidth={0.15} />
+    </G>
+  );
+}
+
 export default function App() {
   const [lang, setLang] = useLang();
   const L = T[lang];
@@ -325,6 +446,16 @@ export default function App() {
   const fx = useRef({ stopUntil: 0, shake: null, parts: [], glow: null }); // 演出
   const [near, setNear] = useState(null); // { team, cm, x, y }
   const [gameDiag, setGameDiag] = useState(null);
+  const field = useRef(null); // { obs: [{ x, y, r }], item: { x, y, r, ph } | null }
+  if (!field.current) field.current = makeField();
+  const heldRef = useRef({ me: false, cpu: false }); // ラッキーアイテムを持っているか（1 つまで。次のエンドに持ち越す）
+  const [held, setHeldState] = useState(heldRef.current);
+  const setHold = (team, v) => { heldRef.current = { ...heldRef.current, [team]: v }; setHeldState(heldRef.current); };
+  const [toast, setToast] = useState(null); // { key, n } 短い知らせ
+  const [lucky, setLucky] = useState(null); // { team, x, y, n } 「ラッキー！」のポップ
+  const showToast = (key) => setToast({ key, n: Date.now() });
+  useEffect(() => { if (!toast) return; const t = setTimeout(() => setToast(null), 1500); return () => clearTimeout(t); }, [toast]);
+  useEffect(() => { if (!lucky) return; const t = setTimeout(() => setLucky(null), 1300); return () => clearTimeout(t); }, [lucky]);
   const thrower = turn % 2 === 0 ? first : other(first);
 
   useEffect(() => {
@@ -335,6 +466,7 @@ export default function App() {
   useEffect(() => {
     let raf;
     let last = null;
+    let lastPulse = 0;
     const f = (t) => {
       const dt = last == null ? 1 / 60 : Math.min(0.05, (t - last) / 1000);
       last = t;
@@ -348,8 +480,10 @@ export default function App() {
       const now = performance.now();
       if (F.shake && now - F.shake.t0 > 260) F.shake = null;
       if (F.glow && now - F.glow.t0 > 1100) F.glow = null;
-      if (F.shake || F.glow || press.current) active = true;
-      if (active) setTick((x) => x + 1);
+      if (F.lucky && now - F.lucky.t0 > 900) F.lucky = null;
+      if (F.shake || F.glow || F.lucky || press.current) active = true;
+      // 星が出ている間は、脈打たせるためにときどき描き直す
+      if (active || (field.current.item && t - lastPulse > 50)) { lastPulse = t; setTick((x) => x + 1); }
       raf = requestAnimationFrame(f);
     };
     raf = requestAnimationFrame(f);
@@ -378,10 +512,25 @@ export default function App() {
   // CPU の番
   useEffect(() => {
     if (phase !== 'cpuWait') return;
+    let delay = 1000;
+    // ラッキーアイテムを持っていたら、ハウスの手前に障害物を置いて守る
+    if (heldRef.current.cpu) {
+      const fl = field.current;
+      for (let k = 0; k < 30; k++) {
+        const x = HX + (Math.random() - 0.5) * 6, y = HY + 13 + Math.random() * 3;
+        if (!canPlace(x, y, OBS_PLACE_R, stones.current, fl.obs, fl.item)) continue;
+        fl.obs.push({ x, y, r: OBS_PLACE_R, placed: 'cpu' });
+        setHold('cpu', false);
+        spray(x, y, 12, 6, '#B9BEC4');
+        showToast('cpuPlaced');
+        delay = 1600;
+        break;
+      }
+    }
     const t = setTimeout(() => {
-      const p = cpuPlan(stones.current);
+      const p = cpuPlan(stones.current, field.current.obs);
       throwStone('cpu', p.vx, p.vy);
-    }, 1000);
+    }, delay);
     return () => clearTimeout(t);
   }, [phase]);
 
@@ -400,7 +549,17 @@ export default function App() {
       const rec = curRec.current;
       if (eff && rec) { rec.press += dt / SIM_SPEED; rec.side += eff.curl * dt; }   // 押した時間は実際の秒数で記録
       HITS.length = 0;
-      const moving = step(stones.current, dt, eff);
+      const fl = field.current;
+      const moving = step(stones.current, dt, eff, { obs: fl.obs, item: fl.item, canPick: (team) => !heldRef.current[team] });
+      // 星を取った：光と「ラッキー！」を出して、星は消える
+      if (fl.item && fl.item.taken) {
+        const it = fl.item;
+        setHold(it.taken, true);
+        F.lucky = { x: it.x, y: it.y, t0: now };
+        spray(it.x, it.y, 16, 9, '#FFD23F');
+        setLucky({ team: it.taken, x: it.x, y: it.y, n: now });
+        fl.item = null;
+      }
       // 押している間は、投げたストーンのうしろに氷の粒が舞う
       if (eff) {
         for (const s of stones.current) {
@@ -472,7 +631,7 @@ export default function App() {
     curRec.current = rec;
   };
   // 押した点 → シートの座標（マウスでもタッチでも同じ）
-  ctl.current.pressAt = (e) => {
+  ctl.current.toSheet = (e) => {
     const n = e.nativeEvent;
     let lx = n.locationX, ly = n.locationY;
     const el = sheet.current;
@@ -481,7 +640,16 @@ export default function App() {
       lx = n.pageX - r.left - (window.scrollX || 0);
       ly = n.pageY - r.top - (window.scrollY || 0);
     }
-    press.current = { x: (lx / VW) * CW, y: (ly / VH) * CH };
+    return { x: (lx / VW) * CW, y: (ly / VH) * CH };
+  };
+  ctl.current.pressAt = (e) => { press.current = ctl.current.toSheet(e); };
+  // アイテムを持っているときの軽いタップ：その場所に障害物を置く
+  ctl.current.place = (p) => {
+    const fl = field.current;
+    if (!p || !canPlace(p.x, p.y, OBS_PLACE_R, stones.current, fl.obs, fl.item)) { showToast('cantPlace'); return; }
+    fl.obs.push({ x: p.x, y: p.y, r: OBS_PLACE_R, placed: 'me' });
+    setHold('me', false);
+    spray(p.x, p.y, 12, 6, '#B9BEC4');
   };
 
   const pan = useRef(
@@ -490,7 +658,7 @@ export default function App() {
       onPanResponderTerminationRequest: () => false,
       onPanResponderGrant: (e) => {
         ctl.current.aiming = ctl.current.canAim;
-        if (ctl.current.aiming) { ctl.current.t0 = Date.now(); setAim({ dx: 0, dy: 0 }); }
+        if (ctl.current.aiming) { ctl.current.t0 = Date.now(); ctl.current.downAt = ctl.current.toSheet(e); setAim({ dx: 0, dy: 0 }); }
         else if (ctl.current.canSteer) ctl.current.pressAt(e);
       },
       onPanResponderMove: (e, g) => {
@@ -499,7 +667,11 @@ export default function App() {
       },
       onPanResponderRelease: (e, g) => {
         press.current = null;
-        if (ctl.current.aiming) { ctl.current.aiming = false; setAim(null); ctl.current.release(g.dx, g.dy); }
+        if (ctl.current.aiming) {
+          ctl.current.aiming = false; setAim(null);
+          if (heldRef.current.me && Math.hypot(g.dx, g.dy) < TAP_PX) ctl.current.place(ctl.current.downAt);
+          else ctl.current.release(g.dx, g.dy);
+        }
       },
       onPanResponderTerminate: () => { press.current = null; ctl.current.aiming = false; setAim(null); },
     })
@@ -528,6 +700,7 @@ export default function App() {
     // 点を取ったチームが次のエンドで先に投げる（点が入らなければそのまま）
     const nf = lastEnd && lastEnd.team ? lastEnd.team : first;
     stones.current = [];
+    field.current = makeField(); // 前のエンドの障害物・星は消して、新しく置く（持っているアイテムは持ち越し）
     prevShot.current = null;
     lastStone.current = null;
     setNear(null);
@@ -540,6 +713,9 @@ export default function App() {
 
   function restart() {
     stones.current = [];
+    field.current = makeField();
+    heldRef.current = { me: false, cpu: false };
+    setHeldState(heldRef.current);
     myThrows.current = [];
     endStart.current = 0;
     curRec.current = null;
@@ -581,7 +757,7 @@ export default function App() {
   const pr = phase === 'moving' && thrower === 'me' ? press.current : null;
   const eff = pressEffect(pr);
   let hint = '';
-  if (phase === 'aim') hint = L.hintAim;
+  if (phase === 'aim') hint = held.me ? L.hintTap + L.hintAim : L.hintAim;
   else if (phase === 'moving' && thrower === 'me') {
     if (eff) {
       const parts = [];
@@ -645,6 +821,11 @@ export default function App() {
             {aimInfo && (
               <Line x1={RX} y1={RY} x2={aimInfo.x2} y2={aimInfo.y2} stroke={aimInfo.ok ? '#16A34A' : '#999'} strokeWidth={0.4} strokeDasharray="1.2,0.9" strokeLinecap="round" />
             )}
+            {field.current.obs.map((o, i) => <Rock key={`o${i}`} o={o} />)}
+            {field.current.item && <Star it={field.current.item} now={now} />}
+            {F.lucky && (
+              <Circle cx={F.lucky.x} cy={F.lucky.y} r={ITEM_R + ((now - F.lucky.t0) / 900) * 5} fill="none" stroke="#FFD23F" strokeWidth={0.6} opacity={Math.max(0, 1 - (now - F.lucky.t0) / 900)} />
+            )}
             {phase === 'aim' && <Stone s={{ team: 'me', x: RX, y: RY }} />}
             {phase === 'cpuWait' && <Stone s={{ team: 'cpu', x: RX, y: RY }} />}
             {glow && (
@@ -676,6 +857,30 @@ export default function App() {
           <View pointerEvents="none" style={[st.near, { left: Math.max(0, Math.min(VW - 170, (near.x / CW) * VW - 85)), top: Math.max(4, (near.y / CH) * VH - 34) }]}>
             <Pop key={`${near.x},${near.y}`} style={[st.nearPill, { borderColor: near.team === 'me' ? '#D63031' : '#B98900' }]}>
               <Text numberOfLines={1} style={[st.nearText, { color: near.team === 'me' ? '#D63031' : '#9C7400' }]}>{L.near(near.cm)}</Text>
+            </Pop>
+          </View>
+        )}
+
+        {(held.me || held.cpu) && phase !== 'over' && (
+          <View pointerEvents="none" style={st.holdBox}>
+            {['me', 'cpu'].filter((t) => held[t]).map((t) => (
+              <Text key={t} numberOfLines={1} style={[st.holdPill, { color: t === 'me' ? '#D63031' : '#9C7400', borderColor: t === 'me' ? '#D63031' : '#B98900' }]}>{L.hold(t)}</Text>
+            ))}
+          </View>
+        )}
+
+        {lucky && (
+          <View pointerEvents="none" style={[st.near, { left: Math.max(0, Math.min(VW - 170, (lucky.x / CW) * VW - 85)), top: Math.max(4, (lucky.y / CH) * VH - 40) }]}>
+            <Pop key={lucky.n} style={[st.nearPill, st.luckyPill]}>
+              <Text numberOfLines={1} style={[st.nearText, st.luckyText]}>{L.lucky(lucky.team)}</Text>
+            </Pop>
+          </View>
+        )}
+
+        {toast && (
+          <View pointerEvents="none" style={st.toastBox}>
+            <Pop key={toast.n} style={st.toast}>
+              <Text numberOfLines={1} style={st.toastText}>{L[toast.key]}</Text>
             </Pop>
           </View>
         )}
@@ -746,6 +951,13 @@ const st = StyleSheet.create({
   near: { position: 'absolute', width: 170, alignItems: 'center' },
   nearPill: { backgroundColor: 'rgba(255,255,255,0.92)', borderWidth: 1.5, borderRadius: 12, paddingVertical: 3, paddingHorizontal: 8 },
   nearText: { fontSize: 12, fontWeight: 'bold' },
+  luckyPill: { borderColor: '#E0A800', backgroundColor: 'rgba(255,248,214,0.95)' },
+  luckyText: { color: '#9C6B00', fontSize: 14 },
+  holdBox: { position: 'absolute', left: 4, top: 4, alignItems: 'flex-start' },
+  holdPill: { fontSize: 11, fontWeight: 'bold', backgroundColor: 'rgba(255,255,255,0.88)', borderWidth: 1, borderRadius: 10, paddingVertical: 1, paddingHorizontal: 6, marginBottom: 3, overflow: 'hidden' },
+  toastBox: { position: 'absolute', left: 0, right: 0, top: '77%', alignItems: 'center' },
+  toast: { backgroundColor: 'rgba(30,40,50,0.85)', borderRadius: 12, paddingVertical: 5, paddingHorizontal: 12 },
+  toastText: { color: '#FFF', fontSize: 13, fontWeight: 'bold' },
   shareBtn: { marginTop: 10, backgroundColor: '#111', paddingVertical: 9, paddingHorizontal: 16, fontSize: 15, textAlign: 'center', textDecorationLine: 'none' },
   overlayScroll: { ...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(0,0,0,0.3)' }, // 結果が長いときは中でスクロール
   overlayScrollIn: { flexGrow: 1, alignItems: 'center', justifyContent: 'center', padding: 10 },
